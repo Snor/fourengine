@@ -39,28 +39,44 @@ cargo build --release --locked --features untrained --target-dir target/plain
 ./target/plain/release/fourengine solve
 ```
 
-## Measurements
+## How much search the pairing proof saves
 
-These are wall-clock medians on an AMD Ryzen 7 5700X (8 cores, 16 logical
-CPUs) under Ubuntu 22.04 on WSL2, with rustc 1.100.1 and the flags above.
-The original is [upstream 6292069](https://github.com/jpekkala/fourengine/commit/62920692424f7a82f6fe07d52ca6d9fd5d235765).
+The [pairing rule and worked example](pairing.md) explain when one reply
+strategy can settle a subtree. The baseline here is [the previous version,
+f712b2a](https://github.com/Snor/fourengine/commit/f712b2a883e9176653327385289d44c4154618eb).
+Both builds use the same move scores, cache, parallel split, compiler and
+flags. The untrained build excludes the trained tree entirely.
 
-| Build | Search workers | Runs | Engine time | Launch to exit |
-| --- | ---: | ---: | ---: | ---: |
-| Upstream | 1 | 3 | 15.848 s | 15.857 s |
-| Untrained | Up to 4 | 3 | 6.672 s | 6.681 s |
-| Trained | Up to 16 | 11 | 0.638 s | 0.647 s |
+| Ordering | Workers | Previous calls | Pairing calls | Previous time | Pairing time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Untrained | 1 | 417.632 M | 40.978 M | 25.943 s | 3.353 s |
+| Untrained | Up to 4 | 431.344 M | 45.791 M | 12.405 s | 2.290 s |
+| Trained | 1 | 77.669 M | 8.697 M | 4.691 s | 0.872 s |
+| Trained | Up to 16 | 99.899 M | 11.115 M | 1.513 s | 0.198 s |
 
-The trained runs ranged from 0.571 to 0.788 seconds of search, about 100
-million recursive calls per run. The times exclude compilation, training,
-proof export and independent replay. One of the three upstream runs overlapped
-other development work. [Individual measurements](timings.csv) include both
-clocks. Node accounting differs between implementations.
+These are medians of recursive calls and engine wall time on a Ryzen 7
+5700X under Ubuntu 22.04 on WSL2 with rustc 1.100.1. The single-worker
+runs were pinned to logical CPU 6. The machine was under varying load
+from other work. Use the single-worker call counts as the most repeatable
+comparison. The pairing test costs more per call. An untrained solve
+on one CPU made 90.2% fewer calls and was about 7.7 times faster by the
+ratio of the measured medians.
 
-A separate affinity check gave 16.634 s for upstream (one run) and 2.305 s
-for this branch (three-run median) pinned to the same logical CPU. With all
-CPUs available the trained build took 0.655 s in that comparison (three-run
-median). The sub-second result depends on parallelism and prior training.
+[All 36 trials](pairing-timings.csv) include launch-to-exit time. Runs
+alternated which version went first. There were five trials per setting
+except the slower untrained baseline, which ran three. Every trial ran
+in a fresh directory with no book. The trained build with pairing took
+0.547 to 1.074 seconds on one worker and 0.122 to 0.327 seconds with all
+CPUs available. Four of five single-worker searches were under one second.
+Training, compilation, proof export and replay are outside these timings.
+[Earlier timings against upstream](timings.csv) predate the pairing changes
+and were collected at a different system load.
+
+To measure the single-worker untrained case after the build above, run
+
+```sh
+taskset -c 6 python3 tools/empty-board/measure.py ./target/plain/release/fourengine --repeat 5 --out target/plain.csv
+```
 
 ## Search and training
 
@@ -75,14 +91,16 @@ median). The sub-second result depends on parallelism and prior training.
   leaves four distinct replies. This changes how much parallel work is
   available, so comparing the two variants also measures scheduling effects.
 * Each worker owns a 2 MiB table and checks full keys. Bitboards detect
-  immediate wins, forced blocks and unsafe drops. The search also checks
-  whether replying in the same column can deny the attacker a win.
+  immediate wins, forced blocks and unsafe drops. Before descending, the
+  search tests each candidate for a guaranteed win or a defence that
+  prevents a loss, depending on the player's goal.
 
 ## Verify a strategy independently
 
-The optional witness build exports the attacker's drop choices. Give it a
-new output path. The file is about 150 MiB and replay uses about 600 MiB of
-memory. The ordinary timed solver never reads this file.
+The optional witness build records attacker choices and the columns
+reserved for a winning reply. Give it a new path. The single-worker files
+here were 29 MiB (trained) and 103 MiB (untrained). The ordinary timed
+solver never reads them.
 
 ```sh
 cargo build --release --locked --features witness --target-dir target/audit
@@ -95,9 +113,17 @@ rustc -O --edition=2021 tools/empty-board/check.rs -o "$proof/check"
 [The standalone checker](check.rs) uses a row-major grid and independently
 enumerates all 69 winning lines. It tests immediate wins and forced drops by
 simulation and checks every legal defender reply. It reuses a board only
-after all its replies pass. Two replays confirmed a win starting in column
-4 and examined about 73.6 million defender replies each. Thread scheduling
-can change the strategy and counts.
+after all its replies pass. To check the untrained version, use
+`--features witness,untrained`. To repeat a single-worker replay, prefix
+the solver invocation after the environment variable with `taskset -c 6`.
+The checker needs no affinity setting.
+
+Both single-worker witnesses started in column 4 and won by ply 41 at the
+latest. The checker examined 55,706,876 legal O replies for the untrained
+version and 80,222,280 for the trained version. These totals describe
+the strategy being replayed. A single pairing shortcut in the search can
+require many moves during replay. A separate parallel trained witness passed with
+80,256,395 legal replies. Parallel scheduling can change the counts.
 
 ## Rebuild the selector
 

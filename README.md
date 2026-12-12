@@ -3,10 +3,14 @@ A perfect Connect-4 solver
 
 ## Empty-board experiment
 
-This branch adds a parallel search for the empty 7 × 6 board. The default
-build uses a column selector trained on an earlier solve of the same board.
-See [timings, single-core results and proof verification](tools/empty-board/README.md)
-for details and instructions for running without the trained selector.
+This branch adds a [pairing proof](tools/empty-board/pairing.md) to the
+empty 7 × 6 search. It can prove a subtree by constructing a legal reply
+to every opposing move. With training disabled and one worker, the rule
+cut recursive calls from 417.6 million to 41.0 million.
+
+The default build also uses parallel search and a column selector trained
+on an earlier solve of this board. See [timings and verification](tools/empty-board/README.md)
+for instructions on disabling both and checking the winning strategy.
 
 ## Quick start
 

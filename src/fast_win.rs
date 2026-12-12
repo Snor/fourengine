@@ -4,7 +4,7 @@
 //!
 //! One byte per column, bottom bit first, with two guard bits per column.
 //! Positions below the parallel frontier have no immediate win for the
-//! player on move. An omitted reply always concedes four on the next turn.
+//! player on move. Every shortcut must account for all opposing replies.
 
 type B = u64;
 const BASE: B = 0x01010101010101;
@@ -90,6 +90,64 @@ fn guess(a: B, occ: B) -> u32 {
         node = (z >> 8) as usize + ((bits[f / 56] >> (f % 56)) & 1) as usize;
     }
 }
+// Can the player who just moved answer every opposing drop by a pair?
+// With NEED_WIN=false, preventing an opposing four suffices. With it true,
+// at least one column must force our own four before the board fills.
+// Some(mask) selects the columns reserved for a vertical win. An empty
+// mask is valid only when a draw suffices. See tools/empty-board/pairing.md.
+#[inline(always)]
+fn pairing<const NEED_WIN: bool>(opponent: B, occupied: B, legal: B, our_targets: B) -> Option<B> {
+    // Normally pair odd rows with the even row above (rows 1..6).
+    // We can reverse the parity of a column if the reply on row 3 or 5
+    // is guaranteed to win. Prefer columns that already start on even
+    // rows. If we need a win and have none, also try columns that would
+    // first use their exposed odd row in a cross-column pair.
+    let even = if NEED_WIN {
+        (legal | (legal << 1)) & EVEN
+    } else {
+        legal & EVEN
+    };
+    let direct = even & (our_targets >> 1);
+    let later = (even & (BASE << 1)) & (our_targets >> 3);
+    let candidates = direct | later;
+    let mut vertical = if NEED_WIN && candidates & legal != 0 {
+        candidates & legal
+    } else {
+        candidates
+    };
+    if NEED_WIN && vertical == 0 {
+        return None;
+    }
+    // Cross-column pairs use exposed even rows in ordinary columns
+    // and exposed odd rows in reserved columns. Each reservation flips
+    // membership, so the number of these loose cells must end up even.
+    if (vertical.count_ones() & 1 != 0) != NEED_WIN {
+        vertical &= vertical - 1;
+    }
+
+    // In a normal column the opponent can have the exposed cell and
+    // odd rows only, until we complete a four on an even row. Find that
+    // cut-off in every byte, using the seventh bit as an end marker.
+    let top = BASE << 6;
+    let stops = (our_targets & EVEN & !occupied & !legal) | top;
+    // Subtracting one per byte and XOR leaves bits through the first
+    // stop inclusive. ODD excludes the stop itself and the end marker.
+    let below = stops ^ (stops - BASE);
+    let odd = ODD & below & !occupied;
+
+    // In reserved columns the opponent may take the exposed cell,
+    // the first empty even row and, for a delayed win, also row 4.
+    let flags = (vertical + BOARD) & top;
+    let columns = flags - (flags >> 6);
+    let extra = (vertical & !direct) << 2;
+    let possible = opponent | legal | (odd & !columns) | vertical | extra;
+    if won(possible) {
+        None
+    } else {
+        Some(vertical)
+    }
+}
+
 // Each worker owns its cache. One slot favours expensive work, one
 // favours recent work. The low 56 bits identify the FULL position.
 // The side and who owns draws follow from the number of pieces.
@@ -124,26 +182,26 @@ impl Search {
         let b = occ ^ a;
         if !multiple(ds) {
             let t = targets(a | ds);
+            let after = occ | ds;
+            let next = (after + BASE) & BOARD;
+            if DRAW {
+                if pairing::<false>(b, after, next, t).is_some() {
+                    return true;
+                }
+            } else if let Some(_plan) = pairing::<true>(b, after, next, t) {
+                #[cfg(feature = "witness")]
+                {
+                    self.evidence.push(record(occ + a + BASE, ds));
+                    self.evidence
+                        .push(record_plan(after + (a | ds) + BASE, _plan));
+                }
+                return true;
+            }
             return if DRAW {
                 !self.visit::<false>(b, occ | ds, t, ply + 1)
             } else {
                 !self.visit::<true>(b, occ | ds, t, ply + 1)
             };
-        }
-        // Pairing defence. All safe choices start on odd rows, so O
-        // can always play immediately above X. Unplayable columns offer
-        // at most their current square (if X wins there later). An even
-        // O threat ends a stack. If even this superset cannot make four,
-        // the attacker cannot force a win.
-        if !DRAW && (ds & EVEN) == 0 {
-            let all = (ds + BOARD) & (BASE << 6);
-            let open = all.wrapping_sub(all >> 6);
-            let top = BASE << 6;
-            let stop = (danger & EVEN & !occ) | top;
-            let below = (stop & ((!stop).wrapping_add(BASE))) - BASE;
-            if !won(a | legal | (ODD & open & below & !occ)) {
-                return false;
-            }
         }
         // Adding BASE puts a marker immediately above each occupied
         // stack. Adding the current player's bits encodes every disc.
@@ -180,6 +238,20 @@ impl Search {
                 #[cfg(feature = "witness")]
                 if !DRAW {
                     self.evidence.push(record(key, m));
+                }
+                return true;
+            }
+            // Test *all* candidates for a closed-form strategy before
+            // searching any subtree. This also catches quiet winning moves.
+            if DRAW {
+                if pairing::<false>(b, o, next, h).is_some() {
+                    return true;
+                }
+            } else if let Some(_plan) = pairing::<true>(b, o, next, h) {
+                #[cfg(feature = "witness")]
+                {
+                    self.evidence.push(record(key, m));
+                    self.evidence.push(record_plan(o + (a | m) + BASE, _plan));
                 }
                 return true;
             }
@@ -237,6 +309,26 @@ fn record(key: B, m: B) -> B {
     let rev = key.swap_bytes() >> 8;
     let c = m.trailing_zeros() / 8;
     key.min(rev) | (((if key > rev { 6 - c } else { c }) as u64) << 56)
+}
+
+// An odd-ply entry describes the reply strategy from this O turn.
+// The low seven bits of its tag mark the reserved columns. Reflections
+// use the same convention as ordinary X choices.
+#[cfg(feature = "witness")]
+fn record_plan(key: B, vertical: B) -> B {
+    let rev = key.swap_bytes() >> 8;
+    let mask = if rev < key {
+        vertical.swap_bytes() >> 8
+    } else {
+        vertical
+    };
+    let mut tag = 0x80u64;
+    for c in 0..7 {
+        if mask & (63 << (8 * c)) != 0 {
+            tag |= 1 << c;
+        }
+    }
+    key.min(rev) | (tag << 56)
 }
 
 // Generate a candidate first-player strategy down to the split depth.
@@ -402,6 +494,63 @@ mod tests {
         (0..7).map(|c| ((b >> (c * 7)) & 63) << (c * 8)).sum()
     }
 
+    #[test]
+    fn cross_column_pair_forces_the_diagonal() {
+        // The example in pairing.md reserves column 2 for a win on row 3.
+        let pos = Position::from_variation("4331343344441").unwrap();
+        let o = spaced(pos.current.0);
+        let x = spaced(pos.other.0);
+        let occ = x | o;
+        let plan = pairing::<true>(o, occ, (occ + BASE) & BOARD, targets(x));
+        assert_eq!(plan, Some(1 << 9));
+        replay(pos, plan.unwrap(), true);
+    }
+
+    #[test]
+    fn exposed_even_threat_is_not_a_barrier() {
+        // The opponent can take a winning cell if it is already playable.
+        // Ignoring higher odd rows in that column once caused a false draw.
+        let pos =
+            Position::from_string("..X.X..\n.XO.OXX\nOOX.XOO\nXXO.OXX\nOXX.OOO\nOOXOXXO").unwrap();
+        let mut engine = Engine::new();
+        engine.set_position(pos);
+        assert_eq!(engine.solve(), Score::Win);
+        let a = spaced(pos.current.0);
+        let b = spaced(pos.other.0);
+        assert!(Search::new().visit::<false>(a, a | b, targets(b), 32));
+    }
+
+    // Play a proposed strategy to the end without testing any of its
+    // bitboard conditions again. Even a losing opponent may play any move.
+    fn replay(pos: Position, plan: B, need_win: bool) {
+        if pos.get_ply() == 42 {
+            assert!(!need_win);
+            return;
+        }
+        let loose = |c: u32| {
+            let height = pos.get_height(c);
+            let reserved = plan & (63 << (8 * c)) != 0;
+            height < 6 && (height % 2 != 0) != reserved
+        };
+        for c in 0..7 {
+            let Some(next) = pos.position_after_drop(c) else {
+                continue;
+            };
+            assert!(!next.other.has_won(), "{pos}");
+            let response = if loose(c) {
+                (0..7).find(|&j| j != c && loose(j)).unwrap()
+            } else {
+                c
+            };
+            let after = next
+                .position_after_drop(response)
+                .expect("illegal response");
+            if !after.other.has_won() {
+                replay(after, plan, need_win);
+            }
+        }
+    }
+
     // Random, reachable nonterminal boards, generated without using the classifier.
     // A nonempty board always uses Fourengine's previous implementation.
     #[test]
@@ -409,38 +558,60 @@ mod tests {
         let mut state = 12345u64;
         let mut search = Search::new();
         let mut engine = Engine::new();
-        let mut checked = 0;
-        for _ in 0..20000 {
-            let mut pos = Position::empty();
-            for _ in 0..32 {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let start = (state >> 33) as u32 % 7;
-                let child = (0..7)
-                    .filter_map(|i| pos.position_after_drop((start + i) % 7))
-                    .find(|q| !q.has_anyone_won());
-                if let Some(q) = child {
-                    pos = q;
+        for ply in [32, 33] {
+            let mut checked = 0;
+            let mut plans = 0;
+            for _ in 0..50000 {
+                let mut pos = Position::empty();
+                for _ in 0..ply {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let start = (state >> 33) as u32 % 7;
+                    let child = (0..7)
+                        .filter_map(|i| pos.position_after_drop((start + i) % 7))
+                        .find(|q| !q.has_anyone_won());
+                    if let Some(q) = child {
+                        pos = q;
+                    } else {
+                        break;
+                    }
+                }
+                if pos.get_ply() != ply || pos.get_immediate_wins().0 != 0 {
+                    continue;
+                }
+                let a = spaced(pos.current.0);
+                let b = spaced(pos.other.0);
+                let occ = a | b;
+                let legal = (occ + BASE) & BOARD;
+                let t = targets(b);
+                engine.set_position(pos);
+                let score = engine.solve();
+                assert!(score.is_exact());
+                let plan = if ply % 2 == 0 {
+                    assert_eq!(
+                        search.visit::<false>(a, occ, t, ply),
+                        score == Score::Win,
+                        "{pos}"
+                    );
+                    pairing::<false>(a, occ, legal, t)
                 } else {
+                    assert_eq!(
+                        search.visit::<true>(a, occ, t, ply),
+                        score != Score::Loss,
+                        "{pos}"
+                    );
+                    pairing::<true>(a, occ, legal, t)
+                };
+                if let Some(mask) = plan {
+                    replay(pos, mask, ply % 2 == 1);
+                    plans += 1;
+                }
+                checked += 1;
+                if checked == 5000 {
                     break;
                 }
             }
-            if pos.get_ply() != 32 || pos.get_immediate_wins().0 != 0 {
-                continue;
-            }
-            let a = spaced(pos.current.0);
-            let b = spaced(pos.other.0);
-            engine.set_position(pos);
-            let expected = engine.solve() == Score::Win;
-            assert_eq!(
-                search.visit::<false>(a, a | b, targets(b), 32),
-                expected,
-                "{pos}"
-            );
-            checked += 1;
-            if checked == 1000 {
-                break;
-            }
+            assert_eq!(checked, 5000);
+            assert!(plans > 0);
         }
-        assert_eq!(checked, 1000);
     }
 }

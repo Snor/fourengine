@@ -44,6 +44,7 @@ struct Check {
     replies: u64,
     direct: u64,
     max_ply: usize,
+    paired: u64,
 }
 impl Check {
     fn wins(&self, discs: u64, cell: usize) -> bool {
@@ -61,7 +62,31 @@ impl Check {
         }
         false
     }
-    fn visit(&mut self, b: Board, ply: usize) {
+    // Read an untrusted prescription. X turns hold a column, O turns
+    // optionally start a whole strategy. Do not infer its validity from
+    // the tag. Replay it against every possible O drop.
+    fn lookup(&self, k: u64) -> Option<u8> {
+        let mut rev = 0;
+        for i in 0..7 {
+            rev = (rev << 8) | ((k >> (i * 8)) & 255);
+        }
+        let canonical = k.min(rev);
+        let i = self.policy.partition_point(|&z| (z >> 8) < canonical);
+        let z = *self.policy.get(i)?;
+        if z >> 8 != canonical {
+            return None;
+        }
+        let token = z as u8;
+        Some(if rev >= k {
+            token
+        } else if token < 7 {
+            6 - token
+        } else {
+            0x80 | ((token & 0x7f).reverse_bits() >> 1)
+        })
+    }
+
+    fn visit(&mut self, b: Board, ply: usize, reply: Option<(usize, u8)>) {
         assert!(ply <= 41);
         if self.immediate(b, true) {
             self.direct += 1;
@@ -73,19 +98,12 @@ impl Check {
         if self.done.contains(&k) {
             return;
         }
-        let mut rev = 0;
-        for i in 0..7 {
-            rev = (rev << 8) | ((k >> (i * 8)) & 255);
-        }
-        let canonical = k.min(rev);
-        let i = self.policy.partition_point(|&z| (z >> 8) < canonical);
-        let c = if i < self.policy.len() && self.policy[i] >> 8 == canonical {
-            let col = (self.policy[i] & 255) as usize;
-            if rev < k {
-                6 - col
-            } else {
-                col
-            }
+        let c = if let Some((column, _)) = reply {
+            self.paired += 1;
+            column
+        } else if let Some(col) = self.lookup(k) {
+            assert!(col < 7);
+            col as usize
         } else {
             // The solver omits forced drops. Verify uniqueness by simulation.
             let mut candidate = None;
@@ -105,6 +123,10 @@ impl Check {
         if ply == 1 {
             println!("First column {}", c + 1);
         }
+        let plan = reply.map(|(_, v)| v).or_else(|| self.lookup(after.key()));
+        if let Some(v) = plan {
+            assert!(v > 0x80);
+        }
         let mut any = false;
         for j in 0..7 {
             if after.height[j] == 6 {
@@ -118,7 +140,23 @@ impl Check {
                 "O wins in column {} at {k:x}",
                 j + 1
             );
-            self.visit(next, ply + 2);
+            let follow = plan.map(|v| {
+                // In an ordinary column, X replies on even rows. A reserved
+                // column reverses that parity. A landing that doesn't start
+                // a vertical pair must have a partner in a different column.
+                let loose = |c: usize| {
+                    after.height[c] < 6 && (after.height[c] % 2 == 1) != (v & (1 << c) != 0)
+                };
+                let column = if loose(j) {
+                    (0..7)
+                        .find(|&c| c != j && loose(c))
+                        .expect("missing partner")
+                } else {
+                    j
+                };
+                (column, v)
+            });
+            self.visit(next, ply + 2, follow);
         }
         assert!(any, "draw");
         self.done.insert(k);
@@ -155,7 +193,7 @@ fn main() {
     let mut policy = Vec::with_capacity(bytes.len() / 8);
     for chunk in bytes.chunks_exact(8) {
         let z = u64::from_le_bytes(chunk.try_into().unwrap());
-        assert!(z >> 56 < 7);
+        assert!(z >> 56 < 7 || z >> 56 > 0x80);
         policy.push(z.rotate_left(8));
     }
     drop(bytes);
@@ -168,8 +206,10 @@ fn main() {
         replies: 0,
         direct: 0,
         max_ply: 0,
+        paired: 0,
     };
-    ck.visit(Board::default(), 1);
+    ck.visit(Board::default(), 1, None);
+    println!("Explicit paired responses replayed: {}", ck.paired);
     println!("Verified X win from the empty standard board");
     println!(
         "Distinct X turns requiring a continuation: {}",
