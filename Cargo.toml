@@ -5,6 +5,8 @@ authors = ["Jukka Pekkala", "Johan Nordlund"]
 edition = "2021"
 
 [features]
+untrained = []
+witness = []
 default = ["clap"]
 
 [lib]

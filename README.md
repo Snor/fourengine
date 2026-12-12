@@ -1,6 +1,13 @@
 # Fourengine
 A perfect Connect-4 solver
 
+## Empty-board experiment
+
+This branch adds a parallel search for the empty 7 × 6 board. The default
+build uses a column selector trained on an earlier solve of the same board.
+See [timings, single-core results and proof verification](tools/empty-board/README.md)
+for details and instructions for running without the trained selector.
+
 ## Quick start
 
 Run in interactive mode:

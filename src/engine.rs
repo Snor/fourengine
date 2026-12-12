@@ -104,6 +104,18 @@ impl Engine {
                 return Score::Win;
             }
         }
+        // The fast path can only prove a win. All other results and
+        // positions keep the existing solver, including its book logic.
+        #[cfg(not(target_arch = "wasm32"))]
+        if BOARD_WIDTH == 7 && BOARD_HEIGHT == 6 && self.book.is_none()
+            && self.position == Position::empty()
+        {
+            let (proved, work) = crate::fast_win::prove();
+            self.work_count += work as usize;
+            if proved {
+                return Score::Win;
+            }
+        }
         self.negamax(AlphaBeta::new(), BOARD_WIDTH * BOARD_HEIGHT)
     }
 
