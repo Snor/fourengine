@@ -82,6 +82,13 @@ draw. X as responder has at least one reserved column. Since the board
 is finite and a reserved column must produce a win before it fills,
 X must win.
 
+For the [general solver](../general/README.md), O sometimes also needs
+a win. A nonempty reservation set already guarantees one. Otherwise O
+will take every currently empty even row strictly above the exposed
+cells, if the game lasts that long. When these guaranteed cells and
+the existing O discs contain a line, play must end with an O win. If
+neither test succeeds, the pairing only proves O can avoid a loss.
+
 The implementation tries one inexpensive set of reservations per move.
 It prefers exposed even landings and removes one reservation if needed
 to fix parity. It can miss other valid strategies. The search checks

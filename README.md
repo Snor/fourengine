@@ -1,16 +1,25 @@
 # Fourengine
 A perfect Connect-4 solver
 
+## Pairing search for arbitrary positions
+
+This branch solves standard 7 × 6 positions from either side to move.
+It returns a win, draw or loss for the player on turn. Nonempty boards
+use a single search thread and no trained move selector. The solver
+checks for a reply strategy before expanding a subtree. If a pairing
+only secures a draw, it continues searching for a possible win.
+
+See [how the exact search works and how to benchmark it](tools/general/README.md).
+The [worked position](tools/empty-board/pairing.md) can be solved with
+`cargo run --release -- solve 4331343344441`. O is to play and loses.
+
 ## Empty-board experiment
 
-This branch adds a [pairing proof](tools/empty-board/pairing.md) to the
-empty 7 × 6 search. It can prove a subtree by constructing a legal reply
-to every opposing move. With training disabled and one worker, the rule
-cut recursive calls from 417.6 million to 41.0 million.
-
-The default build also uses parallel search and a column selector trained
-on an earlier solve of this board. See [timings and verification](tools/empty-board/README.md)
-for instructions on disabling both and checking the winning strategy.
+The native empty-board shortcut still attempts a parallel proof first
+when there is no book. Its default build uses a selector trained on a
+prior solve of that same board. See [empty-board measurements and
+verification](tools/empty-board/README.md) for the untrained build and
+the independent strategy checker.
 
 ## Quick start
 

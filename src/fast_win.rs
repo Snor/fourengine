@@ -1,10 +1,14 @@
-//! First-player win proof for standard 7x6. Draws count for the defender.
-//! Only a successful proof is conclusive. Otherwise Engine::solve continues
-//! with its original three-outcome search.
+//! Standard 7x6 solver. Each search asks whether a specified colour
+//! can force a win. Its opponent succeeds with a win or a draw.
+//! A nonempty root may need both questions to determine the exact score.
+//! Only the specialised empty-board proof uses trained ordering or workers.
 //!
 //! One byte per column, bottom bit first, with two guard bits per column.
-//! Positions below the parallel frontier have no immediate win for the
-//! player on move. Every shortcut must account for all opposing replies.
+//! At entry to visit the player on move has no immediate win. The engine
+//! checks this at the root and safe() enforces it at every subsequent drop.
+
+use crate::position::Position;
+use crate::score::Score;
 
 type B = u64;
 const BASE: B = 0x01010101010101;
@@ -12,6 +16,9 @@ const BOARD: B = BASE * 63;
 const ODD: B = BASE * 21;
 const EVEN: B = BASE * 42;
 const MASK: B = (1 << 56) - 1;
+// The marker of a full column is bit 6. Bit 7 is always free, even in
+// the canonical key. The two questions can have different answers.
+const O_MUST_WIN: B = 1 << 7;
 const WIN: B = 1 << 56;
 const IDX: u32 = 17;
 const ORDER: [usize; 7] = [3, 2, 4, 1, 5, 0, 6];
@@ -91,18 +98,18 @@ fn guess(a: B, occ: B) -> u32 {
     }
 }
 // Can the player who just moved answer every opposing drop by a pair?
-// With NEED_WIN=false, preventing an opposing four suffices. With it true,
-// at least one column must force our own four before the board fills.
-// Some(mask) selects the columns reserved for a vertical win. An empty
-// mask is valid only when a draw suffices. See tools/empty-board/pairing.md.
+// The parity of the empty cells depends on who just played, regardless
+// of which side needs a win. X must reserve an odd number of columns,
+// O an even number. O may need an extra check to exclude a draw.
+// See tools/empty-board/pairing.md for the construction.
 #[inline(always)]
-fn pairing<const NEED_WIN: bool>(opponent: B, occupied: B, legal: B, our_targets: B) -> Option<B> {
+fn pairing<const X_MOVED: bool>(opponent: B, occupied: B, legal: B, our_targets: B) -> Option<B> {
     // Normally pair odd rows with the even row above (rows 1..6).
     // We can reverse the parity of a column if the reply on row 3 or 5
     // is guaranteed to win. Prefer columns that already start on even
-    // rows. If we need a win and have none, also try columns that would
-    // first use their exposed odd row in a cross-column pair.
-    let even = if NEED_WIN {
+    // rows. X must reserve at least one column, so if needed also try
+    // stacks that first use an exposed odd row in a cross-column pair.
+    let even = if X_MOVED {
         (legal | (legal << 1)) & EVEN
     } else {
         legal & EVEN
@@ -110,18 +117,18 @@ fn pairing<const NEED_WIN: bool>(opponent: B, occupied: B, legal: B, our_targets
     let direct = even & (our_targets >> 1);
     let later = (even & (BASE << 1)) & (our_targets >> 3);
     let candidates = direct | later;
-    let mut vertical = if NEED_WIN && candidates & legal != 0 {
+    let mut vertical = if X_MOVED && candidates & legal != 0 {
         candidates & legal
     } else {
         candidates
     };
-    if NEED_WIN && vertical == 0 {
+    if X_MOVED && vertical == 0 {
         return None;
     }
     // Cross-column pairs use exposed even rows in ordinary columns
     // and exposed odd rows in reserved columns. Each reservation flips
     // membership, so the number of these loose cells must end up even.
-    if (vertical.count_ones() & 1 != 0) != NEED_WIN {
+    if (vertical.count_ones() & 1 != 0) != X_MOVED {
         vertical &= vertical - 1;
     }
 
@@ -148,16 +155,42 @@ fn pairing<const NEED_WIN: bool>(opponent: B, occupied: B, legal: B, our_targets
     }
 }
 
-// Each worker owns its cache. One slot favours expensive work, one
-// favours recent work. The low 56 bits identify the FULL position.
-// The side and who owns draws follow from the number of pieces.
-struct Search {
+// For a reservation the responder must win before that column fills.
+// Without one, O would still take every empty even row above the exposed
+// cells. If those discs guarantee four, finishing in a draw is impossible.
+#[inline(always)]
+fn guarantees_win(reserved: B, ours: B, occupied: B, legal: B) -> bool {
+    reserved != 0 || won(ours | (EVEN & !(occupied | legal)))
+}
+
+#[inline(always)]
+fn strategy<const X_MOVED: bool, const O_ATTACKS: bool>(
+    opponent: B,
+    occupied: B,
+    legal: B,
+    our_targets: B,
+) -> Option<B> {
+    let reserved = pairing::<X_MOVED>(opponent, occupied, legal, our_targets)?;
+    if O_ATTACKS && !X_MOVED && !guarantees_win(reserved, occupied ^ opponent, occupied, legal) {
+        return None;
+    }
+    Some(reserved)
+}
+
+// Convert Fourengine's seven-bit columns into byte lanes at the root.
+fn spaced(b: B) -> B {
+    (0..7).map(|c| ((b >> (c * 7)) & 63) << (c * 8)).sum()
+}
+
+// The general solver reuses one table across calls. Each opening worker
+// has its own. Each slot retains one expensive and one recent result.
+struct Search<const OPENING: bool> {
     #[cfg(feature = "witness")]
     evidence: Vec<B>,
     table: Vec<[B; 2]>,
     n: B,
 }
-impl Search {
+impl<const OPENING: bool> Search<OPENING> {
     fn new() -> Self {
         Self {
             #[cfg(feature = "witness")]
@@ -166,9 +199,16 @@ impl Search {
             n: 0,
         }
     }
-    // DRAW means a draw suffices for the side on move. The returned
-    // bit indicates whether that side can achieve its goal.
-    fn visit<const DRAW: bool>(&mut self, a: B, occ: B, danger: B, ply: u32) -> bool {
+
+    // Return whether the side on move can reach its goal. The attacker
+    // needs a win and the defender can draw. Only X_TO_MOVE alternates.
+    fn visit<const X_TO_MOVE: bool, const O_ATTACKS: bool>(
+        &mut self,
+        a: B,
+        occ: B,
+        danger: B,
+        ply: u32,
+    ) -> bool {
         self.n += 1;
         let legal = (occ + BASE) & BOARD;
         let mut ds = safe(legal, danger);
@@ -177,30 +217,26 @@ impl Search {
         }
         // With at most two cells remaining and a safe move, play draws.
         if ply >= 40 {
-            return DRAW;
+            return X_TO_MOVE == O_ATTACKS;
         }
         let b = occ ^ a;
         if !multiple(ds) {
             let t = targets(a | ds);
             let after = occ | ds;
             let next = (after + BASE) & BOARD;
-            if DRAW {
-                if pairing::<false>(b, after, next, t).is_some() {
-                    return true;
-                }
-            } else if let Some(_plan) = pairing::<true>(b, after, next, t) {
+            if let Some(_plan) = strategy::<X_TO_MOVE, O_ATTACKS>(b, after, next, t) {
                 #[cfg(feature = "witness")]
-                {
+                if OPENING && X_TO_MOVE {
                     self.evidence.push(record(occ + a + BASE, ds));
                     self.evidence
                         .push(record_plan(after + (a | ds) + BASE, _plan));
                 }
                 return true;
             }
-            return if DRAW {
-                !self.visit::<false>(b, occ | ds, t, ply + 1)
+            return if X_TO_MOVE {
+                !self.visit::<false, O_ATTACKS>(b, after, t, ply + 1)
             } else {
-                !self.visit::<true>(b, occ | ds, t, ply + 1)
+                !self.visit::<true, O_ATTACKS>(b, after, t, ply + 1)
             };
         }
         // Adding BASE puts a marker immediately above each occupied
@@ -210,7 +246,7 @@ impl Search {
         if key == rev {
             ds &= 0xffffffff;
         }
-        let k = key.min(rev);
+        let k = key.min(rev) | if O_ATTACKS { O_MUST_WIN } else { 0 };
         let slot = self.table[index(k)];
         if slot[0] & MASK == k {
             return slot[0] & WIN != 0;
@@ -219,7 +255,7 @@ impl Search {
             return slot[1] & WIN != 0;
         }
         let start = self.n;
-        let hint = if !cfg!(feature = "untrained") && !DRAW && ply <= 18 {
+        let hint = if OPENING && !cfg!(feature = "untrained") && X_TO_MOVE && ply <= 18 {
             guess(a, occ)
         } else {
             9
@@ -236,20 +272,16 @@ impl Search {
             let next = (o + BASE) & BOARD;
             if safe(next, h) == 0 {
                 #[cfg(feature = "witness")]
-                if !DRAW {
+                if OPENING && X_TO_MOVE {
                     self.evidence.push(record(key, m));
                 }
                 return true;
             }
             // Test *all* candidates for a closed-form strategy before
             // searching any subtree. This also catches quiet winning moves.
-            if DRAW {
-                if pairing::<false>(b, o, next, h).is_some() {
-                    return true;
-                }
-            } else if let Some(_plan) = pairing::<true>(b, o, next, h) {
+            if let Some(_plan) = strategy::<X_TO_MOVE, O_ATTACKS>(b, o, next, h) {
                 #[cfg(feature = "witness")]
-                {
+                if OPENING && X_TO_MOVE {
                     self.evidence.push(record(key, m));
                     self.evidence.push(record_plan(o + (a | m) + BASE, _plan));
                 }
@@ -276,15 +308,15 @@ impl Search {
         }
         let mut res = false;
         for mv in &moves[..n] {
-            let r = if DRAW {
-                self.visit::<false>(b, occ | mv.m, mv.threats, ply + 1)
+            let r = if X_TO_MOVE {
+                self.visit::<false, O_ATTACKS>(b, occ | mv.m, mv.threats, ply + 1)
             } else {
-                self.visit::<true>(b, occ | mv.m, mv.threats, ply + 1)
+                self.visit::<true, O_ATTACKS>(b, occ | mv.m, mv.threats, ply + 1)
             };
 
             if !r {
                 #[cfg(feature = "witness")]
-                if !DRAW {
+                if OPENING && X_TO_MOVE {
                     self.evidence.push(record(key, mv.m));
                 }
                 res = true;
@@ -301,6 +333,89 @@ impl Search {
             slot[1] = item
         }
         res
+    }
+}
+
+// Reuse the cache between roots, but allocate it only for positions
+// that actually branch. Forced sequences are common in late endgames.
+#[derive(Default)]
+pub(crate) struct Solver {
+    cache: Option<Search<false>>,
+}
+
+impl Solver {
+    pub(crate) fn reset(&mut self) {
+        if let Some(search) = &mut self.cache {
+            search.table.fill([0; 2]);
+        }
+    }
+
+    // The public engine has already checked for terminal positions and
+    // immediate wins. A safe drop preserves the latter precondition.
+    pub(crate) fn solve(&mut self, position: Position) -> (Score, B) {
+        let mut a = spaced(position.current.0);
+        let mut b = spaced(position.other.0);
+        let mut ply = (a | b).count_ones();
+        let mut forced = 0;
+        let mut work = 0;
+        let score = loop {
+            let occ = a | b;
+            let legal = (occ + BASE) & BOARD;
+            let danger = targets(b);
+            let moves = safe(legal, danger);
+            work += 1;
+            if moves == 0 {
+                break Score::Loss;
+            }
+            if ply >= 40 {
+                break Score::Draw;
+            }
+            // Peel forced replies once, before asking either win question.
+            if !multiple(moves) {
+                (a, b) = (b, a | moves);
+                ply += 1;
+                forced += 1;
+                continue;
+            }
+
+            // An external root has no parent to check the previous
+            // player's pairing strategy. A winning one settles it here.
+            let x_to_move = ply % 2 == 0;
+            let plan = if x_to_move {
+                pairing::<false>(a, occ, legal, danger)
+            } else {
+                pairing::<true>(a, occ, legal, danger)
+            };
+            if let Some(reserved) = plan {
+                if guarantees_win(reserved, b, occ, legal) {
+                    break Score::Loss;
+                }
+            }
+
+            let s = self.cache.get_or_insert_with(Search::new);
+            s.n = 0;
+            // At even ply, an O drawing strategy already rules out an
+            // X win. At odd ply, every successful X pairing wins.
+            let result = if x_to_move {
+                if plan.is_none() && s.visit::<true, false>(a, occ, danger, ply) {
+                    Score::Win
+                } else if s.visit::<true, true>(a, occ, danger, ply) {
+                    Score::Draw
+                } else {
+                    Score::Loss
+                }
+            } else if !s.visit::<false, false>(a, occ, danger, ply) {
+                Score::Loss
+            } else if s.visit::<false, true>(a, occ, danger, ply) {
+                Score::Win
+            } else {
+                Score::Draw
+            };
+            // The first visit already counts this branching position.
+            work += s.n - 1;
+            break result;
+        };
+        (if forced % 2 == 0 { score } else { score.flip() }, work)
     }
 }
 
@@ -334,12 +449,14 @@ fn record_plan(key: B, vertical: B) -> B {
 // Generate a candidate first-player strategy down to the split depth.
 // If even one proposed move fails, this attempt proves nothing. Every
 // opponent response is covered, up to exact reflection and wins in one.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct Job {
     x: B,
     occ: B,
     depth: u32,
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn expand(
     x: B,
     o: B,
@@ -388,6 +505,7 @@ fn expand(
     }
     true
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prove() -> (bool, B) {
     // With no trained ordering, try the central opening and search every
     // non-equivalent reply directly, without guessing the second X move.
@@ -418,7 +536,7 @@ pub(crate) fn prove() -> (bool, B) {
         let workers: Vec<_> = (0..threads.min(args.len()))
             .map(|_| {
                 sc.spawn(|| {
-                    let mut s = Search::new();
+                    let mut s = Search::<true>::new();
                     while ok.load(Relaxed) {
                         let idx = jobs.fetch_add(1, Relaxed);
                         if idx >= args.len() {
@@ -426,7 +544,7 @@ pub(crate) fn prove() -> (bool, B) {
                         }
                         let j = args[idx];
 
-                        if !s.visit::<false>(j.x, j.occ, targets(j.occ ^ j.x), j.depth) {
+                        if !s.visit::<true, false>(j.x, j.occ, targets(j.occ ^ j.x), j.depth) {
                             ok.store(false, Relaxed);
                             break;
                         }
@@ -490,10 +608,6 @@ mod tests {
         }
     }
 
-    fn spaced(b: B) -> B {
-        (0..7).map(|c| ((b >> (c * 7)) & 63) << (c * 8)).sum()
-    }
-
     #[test]
     fn cross_column_pair_forces_the_diagonal() {
         // The example in pairing.md reserves column 2 for a win on row 3.
@@ -517,7 +631,7 @@ mod tests {
         assert_eq!(engine.solve(), Score::Win);
         let a = spaced(pos.current.0);
         let b = spaced(pos.other.0);
-        assert!(Search::new().visit::<false>(a, a | b, targets(b), 32));
+        assert!(Search::<false>::new().visit::<true, false>(a, a | b, targets(b), 32));
     }
 
     // Play a proposed strategy to the end without testing any of its
@@ -551,13 +665,99 @@ mod tests {
         }
     }
 
+    // A deliberately small oracle. No table, move ordering, threat
+    // shortcuts, pairing, or calls to either solver.
+    fn minimax(pos: Position) -> Score {
+        if pos.get_ply() == 42 {
+            return Score::Draw;
+        }
+        let mut best = Score::Loss;
+        for col in 0..7 {
+            if let Some(child) = pos.position_after_drop(col) {
+                if child.other.has_won() {
+                    return Score::Win;
+                }
+                let score = minimax(child).flip();
+                if score > best {
+                    best = score;
+                }
+                if best == Score::Win {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn handles_draws_forced_moves_and_reused_tables() {
+        let mut engine = Engine::new();
+        for (moves, expected) in [
+            ("4331343344441", Score::Loss),
+            ("65365573472453616466", Score::Loss),
+            ("43561763154427217267173112573", Score::Draw),
+            ("4321135436635215676211563465", Score::Win),
+            ("121212", Score::Win),
+            ("1212121", Score::Loss),
+        ] {
+            let pos = Position::from_variation(moves).unwrap();
+            for board in [pos, pos.flip(), pos] {
+                engine.set_position(board);
+                let start = engine.work_count;
+                assert_eq!(engine.solve(), expected, "{moves}");
+                assert_eq!(engine.position, board);
+                if moves == "4331343344441" {
+                    assert_eq!(engine.work_count - start, 1);
+                }
+            }
+        }
+        engine.reset();
+        assert_eq!(engine.work_count, 0);
+    }
+
+    #[test]
+    fn honours_book_and_switches_to_pairing_after_last_book_ply() {
+        use crate::book::Book;
+        let mut engine = Engine::new();
+        let early = Position::from_variation("71711535").unwrap();
+        let line = format!("{}+", early.as_hex_string());
+        engine.set_book(Box::new(Book::from_lines(&line).unwrap()));
+        engine.set_position(early);
+        assert_eq!(engine.solve(), Score::Win);
+        assert_eq!(engine.work_count, 1);
+        engine.reset();
+        engine.set_position(Position::from_variation("4331343344441").unwrap());
+        assert_eq!(engine.solve(), Score::Loss);
+        assert_eq!(engine.work_count, 1);
+        // A missing entry at the book boundary must still search its children.
+        engine.set_position(Position::from_variation("13373247").unwrap());
+        assert_eq!(engine.solve(), Score::Win);
+        assert!(engine.work_count > 2);
+    }
+
+    #[test]
+    #[ignore = "solves 128 eight-ply positions without loading a book into the engine"]
+    fn check_published_scores() {
+        use crate::book::Book;
+        let reference = Book::from_lines(include_str!("../books/7x6-ply8.txt")).unwrap();
+        let mut engine = Engine::new();
+        assert!(reference.len() >= 128);
+        for entry in reference.iter().step_by(reference.len() / 128).take(128) {
+            let pos = entry.get_position();
+            engine.reset();
+            engine.set_position(pos);
+            assert_eq!(engine.solve(), entry.get_score(), "{pos}");
+        }
+    }
+
     // Random, reachable nonterminal boards, generated without using the classifier.
-    // A nonempty board always uses Fourengine's previous implementation.
+    // Keep the original three-outcome search as an independent reference.
     #[test]
     fn endgames_match_fourengine() {
         let mut state = 12345u64;
-        let mut search = Search::new();
-        let mut engine = Engine::new();
+        let mut search = Search::<false>::new();
+        let mut engine = Engine::reference();
+        let mut actual = Engine::new();
         for ply in [32, 33] {
             let mut checked = 0;
             let mut plans = 0;
@@ -586,23 +786,42 @@ mod tests {
                 engine.set_position(pos);
                 let score = engine.solve();
                 assert!(score.is_exact());
+                if checked < 256 {
+                    assert_eq!(minimax(pos), score, "plain minimax {pos}");
+                }
+                actual.set_position(pos);
+                assert_eq!(actual.solve(), score, "{pos}");
+                actual.set_position(pos.flip());
+                assert_eq!(actual.solve(), score, "reflected {pos}");
                 let plan = if ply % 2 == 0 {
                     assert_eq!(
-                        search.visit::<false>(a, occ, t, ply),
+                        search.visit::<true, false>(a, occ, t, ply),
                         score == Score::Win,
+                        "{pos}"
+                    );
+                    assert_eq!(
+                        search.visit::<true, true>(a, occ, t, ply),
+                        score != Score::Loss,
                         "{pos}"
                     );
                     pairing::<false>(a, occ, legal, t)
                 } else {
                     assert_eq!(
-                        search.visit::<true>(a, occ, t, ply),
+                        search.visit::<false, false>(a, occ, t, ply),
                         score != Score::Loss,
+                        "{pos}"
+                    );
+                    assert_eq!(
+                        search.visit::<false, true>(a, occ, t, ply),
+                        score == Score::Win,
                         "{pos}"
                     );
                     pairing::<true>(a, occ, legal, t)
                 };
                 if let Some(mask) = plan {
-                    replay(pos, mask, ply % 2 == 1);
+                    let must_win = guarantees_win(mask, b, occ, legal);
+                    assert!(must_win || ply % 2 == 0);
+                    replay(pos, mask, must_win);
                     plans += 1;
                 }
                 checked += 1;

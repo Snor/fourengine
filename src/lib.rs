@@ -8,5 +8,4 @@ pub mod position;
 pub mod score;
 pub mod trans_table;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod fast_win;

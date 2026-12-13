@@ -15,6 +15,9 @@ pub struct Engine {
     pub heuristic: FixedHeuristic,
     ply: u32,
     book: Option<Box<Book>>,
+    // The original search handles any prefix that may reach the book.
+    pairing_from: u32,
+    pairing: crate::fast_win::Solver,
 }
 
 #[derive(Clone, Copy)]
@@ -73,16 +76,30 @@ impl Engine {
             heuristic: FixedHeuristic {},
             ply: 0,
             book: None,
+            pairing_from: 0,
+            pairing: crate::fast_win::Solver::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reference() -> Self {
+        Self {
+            pairing_from: u32::MAX,
+            ..Self::new()
         }
     }
 
     pub fn set_book(&mut self, book: Box<Book>) {
+        self.pairing_from = book.first_ply_past_book();
         self.book = Some(book);
     }
 
     pub fn reset(&mut self) {
         self.work_count = 0;
-        self.trans_table.reset();
+        if self.pairing_from != 0 || BOARD_WIDTH != 7 || BOARD_HEIGHT != 6 {
+            self.trans_table.reset();
+        }
+        self.pairing.reset();
     }
 
     pub fn set_position(&mut self, position: Position) {
@@ -104,8 +121,8 @@ impl Engine {
                 return Score::Win;
             }
         }
-        // The fast path can only prove a win. All other results and
-        // positions keep the existing solver, including its book logic.
+        // The specialised parallel proof can only prove an X win.
+        // If inconclusive, use the exact search below.
         #[cfg(not(target_arch = "wasm32"))]
         if BOARD_WIDTH == 7 && BOARD_HEIGHT == 6 && self.book.is_none()
             && self.position == Position::empty()
@@ -182,6 +199,12 @@ impl Engine {
     fn negamax(&mut self, ab: AlphaBeta, max_depth: u32) -> Score {
         #[cfg(debug_assertions)]
         self.check_negamax_preconditions();
+
+        if BOARD_WIDTH == 7 && BOARD_HEIGHT == 6 && self.ply >= self.pairing_from {
+            let (score, work) = self.pairing.solve(self.position);
+            self.work_count += work as usize;
+            return score;
+        }
 
         if self.ply == BOARD_WIDTH * BOARD_HEIGHT - 1 {
             return Score::Draw;

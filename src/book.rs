@@ -182,6 +182,7 @@ pub struct Book {
     /// A bitwise union of the plies of positions stored in this book. It is recommended that books
     /// contain plies that are powers of two (e.g. 4 and 8) so that the ply mask works efficiently.
     ply_mask: u32,
+    first_ply_past_book: u32,
 }
 
 impl Book {
@@ -189,6 +190,7 @@ impl Book {
         Book {
             entries: vec![],
             ply_mask: 0,
+            first_ply_past_book: 0,
         }
     }
 
@@ -318,6 +320,7 @@ impl Book {
     fn add_entry(&mut self, entry: BookEntry) {
         let ply = entry.get_position().get_ply();
         self.ply_mask |= ply;
+        self.first_ply_past_book = self.first_ply_past_book.max(ply + 1);
         self.entries.push(entry);
     }
 
@@ -330,6 +333,10 @@ impl Book {
     /// hot path of the engine so it must be kept as simple as possible.
     pub fn contains_ply(&self, ply: u32) -> bool {
         self.ply_mask & ply != 0
+    }
+
+    pub(crate) fn first_ply_past_book(&self) -> u32 {
+        self.first_ply_past_book
     }
 
     pub fn get(&self, position: &Position) -> Score {

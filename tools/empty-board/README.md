@@ -6,10 +6,12 @@ workers and a decision tree trained on an earlier solve of this same board**.
 Each leaf suggests one column. The tree contains no position scores. Each run
 starts with empty transposition tables and must prove the win by search.
 
-This is a specialised benchmark. A failed proof falls back to the original
-three-outcome search. Nonempty positions, book-backed calls and WebAssembly
-use the original path. The result establishes the winner. It gives no lower
-bound on how many moves the winner needs.
+The measurements here describe the specialised empty-board benchmark at
+`f55ca45`. This branch now uses the [general pairing solver](../general/README.md)
+for nonempty boards, WebAssembly and the fallback after an inconclusive
+opening proof. The witness exporter below covers only the native empty-board
+proof. The result establishes the winner, without a lower bound on how many
+moves the winner needs.
 
 ## Reproduce the timing
 
